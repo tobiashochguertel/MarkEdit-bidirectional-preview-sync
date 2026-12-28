@@ -243,8 +243,19 @@ export class BidirectionalPreviewSync {
   }
 
   private attachScrollListeners(editorScroller: HTMLElement, previewPane: HTMLElement): void {
+    // In whileScrolling mode, sync synchronously inside the scroll handler.
+    // Scroll events fire during the rendering update before paint, so writing
+    // the paired pane's scrollTop here lands in the same frame. Deferring with
+    // requestAnimationFrame moves the write to the next frame, leaving the
+    // paired pane a frame behind — an offset proportional to scroll speed.
+    const syncInHandler = this.settings.syncTiming === 'whileScrolling';
+
     const editorHandler = () => {
       if (this.source === 'preview') {
+        return;
+      }
+      if (syncInHandler) {
+        this.syncEditorToPreview(editorScroller, previewPane);
         return;
       }
       this.scheduleEditorSync(editorScroller, previewPane);
@@ -252,6 +263,10 @@ export class BidirectionalPreviewSync {
 
     const previewHandler = () => {
       if (this.source === 'editor') {
+        return;
+      }
+      if (syncInHandler) {
+        this.syncPreviewToEditor(editorScroller, previewPane);
         return;
       }
       this.schedulePreviewSync(editorScroller, previewPane);
