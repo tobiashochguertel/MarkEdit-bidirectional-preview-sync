@@ -1,9 +1,10 @@
 import { EditorSelection } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import type { ViewUpdate } from '@codemirror/view';
 import { MarkEdit } from 'markedit-api';
 
 import { PreviewBlockIndex, type BlockEntry } from './previewBlocks';
-import { previewSelectionToEditorSelection } from './previewSelection';
+import { editorSelectionToPreviewRange, previewSelectionToEditorSelection } from './previewSelection';
 import { loadSettings, markEditPreviewSyncScrollDisabled, PREVIEW_SETTINGS_NAMESPACE, settingsObject } from './settings';
 import type { Settings, SyncTiming } from './settings';
 import { readSettings, writeSettings } from './settingsFile';
@@ -35,6 +36,14 @@ const PREVIEW_SELECTOR = '.markdown-body';
 const LOCK_RELEASE_MS = 180;
 const SCROLL_SETTLE_MS = 220;
 const SMOOTH_LOCK_RELEASE_MS = 1200;
+const EDITOR_SELECTION_HIGHLIGHT_NAME = 'markedit-bidirectional-editor-selection';
+const EDITOR_SELECTION_HIGHLIGHT_STYLE_ID = 'markedit-bidirectional-editor-selection-style';
+const EDITOR_SELECTION_HIGHLIGHT_CSS =
+  `::highlight(${EDITOR_SELECTION_HIGHLIGHT_NAME}) {
+  background-color: rgba(0, 122, 255, 0.35);
+  background-color: Highlight;
+  color: HighlightText;
+}`;
 
 export class BidirectionalPreviewSync {
   private settings: Settings = loadSettings();
@@ -45,6 +54,11 @@ export class BidirectionalPreviewSync {
   private editorFrame: number | undefined;
   private previewFrame: number | undefined;
   private selectionFrame: number | undefined;
+  private editorSelectionFrame: number | undefined;
+  // Echo guard for preview→editor writes: set synchronously around the CM6
+  // dispatch so the editor→preview update listener skips the selection we just
+  // mirrored back into the editor.
+  private suppressEditorSelectionMirror = false;
   private previewPointerDown = false;
   private attachFrame: number | undefined;
   private attachedPreviewPane: HTMLElement | undefined;
@@ -90,6 +104,11 @@ export class BidirectionalPreviewSync {
       cancelAnimationFrame(this.selectionFrame);
       this.selectionFrame = undefined;
     }
+    if (this.editorSelectionFrame !== undefined) {
+      cancelAnimationFrame(this.editorSelectionFrame);
+      this.editorSelectionFrame = undefined;
+    }
+    this.clearEditorSelectionHighlight();
     if (this.attachFrame !== undefined) {
       cancelAnimationFrame(this.attachFrame);
       this.attachFrame = undefined;
@@ -148,6 +167,11 @@ export class BidirectionalPreviewSync {
     this.clearSourceLock();
     this.attachScrollListeners(MarkEdit.editorView.scrollDOM, previewPane);
     this.attachSelectionListeners(previewPane);
+    if (this.settings.mirrorPreviewSelection) {
+      this.scheduleEditorSelectionMirror(previewPane);
+    } else {
+      this.clearEditorSelectionHighlight();
+    }
   }
 
   syncTiming(): SyncTiming {
@@ -156,6 +180,30 @@ export class BidirectionalPreviewSync {
 
   mirrorPreviewSelection(): boolean {
     return this.settings.mirrorPreviewSelection;
+  }
+
+  // Called from the once-installed CodeMirror update listener in main.ts.
+  // Selected text in the editor is mirrored as a CSS Custom Highlight in the
+  // preview. A highlight is painted independently of the native selection, so
+  // the editor keeps focus and its own selection while the preview shows the
+  // matching rendered span.
+  handleEditorUpdate(update: ViewUpdate): void {
+    if (!this.started || !this.settings.mirrorPreviewSelection) {
+      return;
+    }
+    if (!update.selectionSet) {
+      return;
+    }
+    // This update is the editor side of a preview→editor mirror we just
+    // dispatched; mirroring it back would be an echo.
+    if (this.suppressEditorSelectionMirror) {
+      return;
+    }
+    const previewPane = this.attachedPreviewPane;
+    if (previewPane === undefined) {
+      return;
+    }
+    this.scheduleEditorSelectionMirror(previewPane);
   }
 
   private observePreviewPane(): void {
@@ -238,6 +286,11 @@ export class BidirectionalPreviewSync {
       cancelAnimationFrame(this.selectionFrame);
       this.selectionFrame = undefined;
     }
+    if (this.editorSelectionFrame !== undefined) {
+      cancelAnimationFrame(this.editorSelectionFrame);
+      this.editorSelectionFrame = undefined;
+    }
+    this.clearEditorSelectionHighlight();
     this.previewPointerDown = false;
     this.mirroredPreviewSelectionStart = undefined;
   }
@@ -279,7 +332,12 @@ export class BidirectionalPreviewSync {
     // editor typing must leave the editor cursor alone.
     const finalizeMirror = (fromPreviewPointer: boolean) =>
       this.schedulePreviewSelectionMirror(previewPane, fromPreviewPointer);
-    const pointerDownHandler = () => { this.previewPointerDown = true; };
+    const pointerDownHandler = () => {
+      this.previewPointerDown = true;
+      // The user is selecting directly in the preview now; a highlight mirrored
+      // from a previous editor selection is stale.
+      this.clearEditorSelectionHighlight();
+    };
     // Mouse release is tracked on the document so a drag that starts in the preview
     // but ends outside it (for example dragging past the pane's edge before
     // releasing) still finalizes the mirror.
@@ -379,6 +437,10 @@ export class BidirectionalPreviewSync {
   }
 
   private mirrorPreviewSelectionToEditor(previewPane: HTMLElement, fromPreviewPointer: boolean): void {
+    // A selection made directly in the preview is shown natively; a highlight
+    // mirrored from an earlier editor selection would be stale.
+    this.clearEditorSelectionHighlight();
+
     const selection = window.getSelection();
     if (selection === null) {
       return;
@@ -420,7 +482,7 @@ export class BidirectionalPreviewSync {
     }
 
     this.mirroredPreviewSelectionStart = mapped.range.from;
-    MarkEdit.editorView.dispatch({
+    this.dispatchEditorSelection({
       selection: mapped.selection,
       effects: EditorView.scrollIntoView(mapped.range, { y: 'nearest' }),
     });
@@ -433,10 +495,84 @@ export class BidirectionalPreviewSync {
 
     const cursor = EditorSelection.cursor(this.mirroredPreviewSelectionStart);
     this.mirroredPreviewSelectionStart = undefined;
-    MarkEdit.editorView.dispatch({
+    this.dispatchEditorSelection({
       selection: EditorSelection.create([cursor]),
       effects: EditorView.scrollIntoView(cursor, { y: 'nearest' }),
     });
+  }
+
+  // Dispatches a preview→editor selection change while suppressing the
+  // editor→preview mirror. CM6 update listeners run synchronously inside
+  // `dispatch`, so the flag is set for exactly the window in which the echoing
+  // update listener fires, then cleared.
+  private dispatchEditorSelection(spec: Parameters<EditorView['dispatch']>[0]): void {
+    this.suppressEditorSelectionMirror = true;
+    try {
+      MarkEdit.editorView.dispatch(spec);
+    } finally {
+      this.suppressEditorSelectionMirror = false;
+    }
+  }
+
+  private scheduleEditorSelectionMirror(previewPane: HTMLElement): void {
+    if (this.editorSelectionFrame !== undefined) {
+      cancelAnimationFrame(this.editorSelectionFrame);
+    }
+
+    this.editorSelectionFrame = requestAnimationFrame(() => {
+      this.editorSelectionFrame = undefined;
+      this.mirrorEditorSelectionToPreview(previewPane);
+    });
+  }
+
+  private mirrorEditorSelectionToPreview(previewPane: HTMLElement): void {
+    if (!this.settings.mirrorPreviewSelection) {
+      this.clearEditorSelectionHighlight();
+      return;
+    }
+
+    const registry = editorSelectionHighlightRegistry();
+    if (registry === undefined) {
+      return;
+    }
+
+    const state = MarkEdit.editorView.state;
+    const ranges: Range[] = [];
+    if (isDisplayed(previewPane)) {
+      const entries = this.blockIndex.all();
+      state.selection.ranges.forEach(selectionRange => {
+        if (selectionRange.empty) {
+          return;
+        }
+        const mapped = editorSelectionToPreviewRange(selectionRange, previewPane, entries, state.doc);
+        if (mapped !== undefined) {
+          ranges.push(mapped.range);
+        }
+      });
+    }
+
+    if (ranges.length === 0) {
+      registry.delete(EDITOR_SELECTION_HIGHLIGHT_NAME);
+      return;
+    }
+
+    this.ensureEditorSelectionHighlightStyle();
+    registry.set(EDITOR_SELECTION_HIGHLIGHT_NAME, new Highlight(...ranges));
+  }
+
+  private clearEditorSelectionHighlight(): void {
+    editorSelectionHighlightRegistry()?.delete(EDITOR_SELECTION_HIGHLIGHT_NAME);
+  }
+
+  private ensureEditorSelectionHighlightStyle(): void {
+    if (document.getElementById(EDITOR_SELECTION_HIGHLIGHT_STYLE_ID) !== null) {
+      return;
+    }
+
+    const style = document.createElement('style');
+    style.id = EDITOR_SELECTION_HIGHLIGHT_STYLE_ID;
+    style.textContent = EDITOR_SELECTION_HIGHLIGHT_CSS;
+    (document.head ?? document.documentElement).appendChild(style);
   }
 
   private syncEditorToPreview(editorScroller: HTMLElement, previewPane: HTMLElement): void {
@@ -719,6 +855,20 @@ export class BidirectionalPreviewSync {
       buttons: ['OK'],
     });
   }
+}
+
+type HighlightRegistryLike = {
+  set(name: string, highlight: Highlight): void;
+  delete(name: string): void;
+};
+
+// CSS Custom Highlight API (Safari 17.2+, WebKit in MarkEdit). Returns undefined
+// on hosts without it so editor→preview mirroring degrades to a no-op.
+function editorSelectionHighlightRegistry(): HighlightRegistryLike | undefined {
+  if (typeof CSS === 'undefined' || typeof Highlight === 'undefined' || !('highlights' in CSS)) {
+    return undefined;
+  }
+  return CSS.highlights as unknown as HighlightRegistryLike;
 }
 
 function lineForY(entry: BlockEntry, y: number): number {

@@ -1,6 +1,6 @@
 # MarkEdit Bidirectional Preview Sync
 
-Keeps [MarkEdit](https://github.com/MarkEdit-app/MarkEdit)’s editor and preview panes synchronized as you switch, scroll, and select text between them. Also includes an experimental feature that mirrors text selection from the preview to the editor.
+Keeps [MarkEdit](https://github.com/MarkEdit-app/MarkEdit)’s editor and preview panes synchronized as you switch, scroll, and select text between them. Also includes an experimental feature that mirrors text selections between the editor and the preview.
 
 [MarkEdit-preview](https://github.com/MarkEdit-app/MarkEdit-preview) can keep the preview aligned as you edit but it’s one-way only; when you scroll the preview it doesn't move the editor. This extension keeps both views aligned, so you can move quickly between reading the rendered document and editing the source.
 
@@ -45,7 +45,7 @@ If you prefer to make the change manually, set MarkEdit-preview's `syncScroll` o
 
 Use *Extensions → Bidirectional Preview Sync → Sync After Scrolling Stops* or *Sync While Scrolling* to change `syncTiming` without manually editing the settings file or relaunching MarkEdit.
 
-Use *Extensions → Bidirectional Preview Sync → Experimental Features → Mirror Preview Selection* to toggle whether selecting text in the preview also selects the matching Markdown source in the editor. This feature is unsupported and has quirks, see note below.
+Use *Extensions → Bidirectional Preview Sync → Experimental Features → Mirror Preview Selection* to toggle selection mirroring in both directions: selecting text in the preview selects the matching Markdown source in the editor, and selecting Markdown source in the editor highlights the matching rendered text in the preview. This feature is unsupported and has quirks, see note below.
 
 ### Manual Settings
 
@@ -64,7 +64,9 @@ Settings can be edited manually under `extension.bidirectionalPreviewSync`:
 - `syncTiming`: controls when the paired view updates.
   - `"afterScroll”` (default) and waits for scrolling to settle.
   - `"whileScrolling"` updates the paired view continuously as you scroll.
-- `mirrorPreviewSelection`: mirrors preview text selections into the editor when set to `true`. Off (`false`) by default.
+- `mirrorPreviewSelection`: mirrors text selections between the preview and the editor when set to `true`. Off (`false`) by default.
+  - Selecting in the preview selects the matching Markdown source in the editor.
+  - Selecting in the editor highlights the matching rendered text in the preview using the CSS Custom Highlight API, so the editor keeps focus and its own selection.
   - Mapping is best-effort. Complex format types may select a nearby source span rather than the exact characters.
 - `referenceRatio`: chooses which part of the visible viewport the extension tries to keep aligned between the editor and preview. Use a number from `0` to `1`:
   - `0` (default) keeps the top visible editor line matched to the top of the preview, `0.5` aligns from the middle of the viewport, and `1` aligns from the bottom.
@@ -74,7 +76,7 @@ Settings edited manually in `settings.json` are read at launch, so quit and reop
 
 ### A Warning About "Mirror Preview Selection"
 
-This is a step beyond scroll sync: while proofreading in preview mode, selecting the text you want to fix also selects it in the editor. This lets you jump straight to it and start typing the correction instead of scanning the source for the right spot.
+This is a step beyond scroll sync: while proofreading in preview mode, selecting the text you want to fix also selects it in the editor. This lets you jump straight to it and start typing the correction instead of scanning the source for the right spot. The reverse direction also works in side-by-side mode: selecting Markdown source in the editor highlights the matching rendered text in the preview, so you can see where an edit lands without leaving the editor.
 
 It's deliberately not an attempt at WYSIWYG Markdown editing. Markdown should be written and edited with its syntax visible, not hidden behind a rendered view. This feature only shortens the trip from "I see the mistake" to "I'm positioned to fix it”.
 

@@ -1,5 +1,5 @@
 import { MarkEdit } from 'markedit-api';
-import type { EditorView } from '@codemirror/view';
+import { EditorView } from '@codemirror/view';
 
 import { installMenu } from './src/menu';
 import { BidirectionalPreviewSync } from './src/sync';
@@ -7,6 +7,13 @@ import { BidirectionalPreviewSync } from './src/sync';
 const controller = new BidirectionalPreviewSync();
 
 installMenu(controller);
+
+// Register during initial script execution so CodeMirror includes this listener
+// in every editor view, including replacements created after a document reload.
+// The callback is gated on the live settings and controller state.
+if (typeof MarkEdit.addExtension === 'function') {
+  MarkEdit.addExtension(EditorView.updateListener.of(update => controller.handleEditorUpdate(update)));
+}
 
 let readyEditor: EditorView | undefined;
 function start(editor: EditorView): void {
