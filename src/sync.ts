@@ -2,7 +2,13 @@ import { EditorSelection } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { MarkEdit } from 'markedit-api';
 
-import { PreviewBlockIndex, type BlockEntry } from './previewBlocks';
+import { PreviewBlockIndex } from './previewBlocks';
+import {
+  editorContentYForLine,
+  editorLineAtContentY,
+  previewContentYForLine,
+  previewLineForContentY,
+} from './scrollMapping';
 import { previewSelectionToEditorSelection } from './previewSelection';
 import { loadSettings, markEditPreviewSyncScrollDisabled, PREVIEW_SETTINGS_NAMESPACE, settingsObject } from './settings';
 import type { Settings, SyncTiming } from './settings';
@@ -35,6 +41,9 @@ const PREVIEW_SELECTOR = '.markdown-body';
 const LOCK_RELEASE_MS = 180;
 const SCROLL_SETTLE_MS = 220;
 const SMOOTH_LOCK_RELEASE_MS = 1200;
+const ECHO_GUARD_MS = 1500;
+const PREVIEW_END_SPACE_VAR = '--markedit-bidirectional-preview-end-space';
+const PREVIEW_END_SPACE_STYLE_ID = 'markedit-bidirectional-preview-end-space-style';
 
 export class BidirectionalPreviewSync {
   private settings: Settings = loadSettings();
@@ -55,6 +64,13 @@ export class BidirectionalPreviewSync {
   private bypassScrollSettle = false;
   private releaseTimer: ReturnType<typeof setTimeout> | undefined;
   private releaseScrollEndDispose: Disposable | undefined;
+  private expectedScroll: { element: HTMLElement; top: number; time: number } | undefined;
+  private paddingTarget: HTMLElement | undefined;
+  private previewExtraPadding = 0;
+  private paddingFrame: number | undefined;
+  private observedPreviewScrollHeight = 0;
+  private layoutSignature = '';
+  private lastSyncSource: Exclude<SyncSource, 'none'> | undefined;
   private mirroredPreviewSelectionStart: number | undefined;
   private started = false;
 
@@ -95,6 +111,13 @@ export class BidirectionalPreviewSync {
       this.attachFrame = undefined;
     }
     this.clearSourceLock();
+    this.expectedScroll = undefined;
+    this.lastSyncSource = undefined;
+    if (this.paddingFrame !== undefined) {
+      cancelAnimationFrame(this.paddingFrame);
+      this.paddingFrame = undefined;
+    }
+    this.restorePreviewPadding();
 
     this.blockIndex.detach();
     this.attachedPreviewPane = undefined;
@@ -187,6 +210,7 @@ export class BidirectionalPreviewSync {
       if (this.started) {
         this.detachScrollListeners();
         this.blockIndex.detach();
+        this.restorePreviewPadding();
         this.attachedPreviewPane = undefined;
         this.started = false;
         this.publishIntegration(false);
@@ -204,6 +228,7 @@ export class BidirectionalPreviewSync {
 
     this.detachScrollListeners();
     this.detachSelectionListeners();
+    this.capturePreviewPadding(previewPane);
     this.blockIndex.attach(previewPane);
     this.attachScrollListeners(MarkEdit.editorView.scrollDOM, previewPane);
     this.attachSelectionListeners(previewPane);
@@ -227,6 +252,11 @@ export class BidirectionalPreviewSync {
       cancelAnimationFrame(this.previewFrame);
       this.previewFrame = undefined;
     }
+    if (this.paddingFrame !== undefined) {
+      cancelAnimationFrame(this.paddingFrame);
+      this.paddingFrame = undefined;
+    }
+    this.expectedScroll = undefined;
   }
 
   private detachSelectionListeners(): void {
@@ -251,10 +281,17 @@ export class BidirectionalPreviewSync {
     const syncInHandler = this.settings.syncTiming === 'whileScrolling';
 
     const editorHandler = () => {
+      if (this.consumeProgrammaticScroll(editorScroller)) {
+        return;
+      }
       if (this.source === 'preview') {
         return;
       }
       if (syncInHandler) {
+        this.maybeSchedulePaddingRefresh(editorScroller, previewPane);
+        if (this.nearScrollEnd(editorScroller)) {
+          this.schedulePreviewPadding();
+        }
         this.syncEditorToPreview(editorScroller, previewPane);
         return;
       }
@@ -262,10 +299,17 @@ export class BidirectionalPreviewSync {
     };
 
     const previewHandler = () => {
+      if (this.consumeProgrammaticScroll(previewPane)) {
+        return;
+      }
       if (this.source === 'editor') {
         return;
       }
       if (syncInHandler) {
+        this.maybeSchedulePaddingRefresh(editorScroller, previewPane);
+        if (this.nearScrollEnd(previewPane)) {
+          this.schedulePreviewPadding();
+        }
         this.syncPreviewToEditor(editorScroller, previewPane);
         return;
       }
@@ -274,6 +318,43 @@ export class BidirectionalPreviewSync {
 
     this.addScrollListener(editorScroller, editorHandler);
     this.addScrollListener(previewPane, previewHandler);
+
+    const schedulePadding = () => this.schedulePreviewPadding();
+    window.addEventListener('resize', schedulePadding);
+    previewPane.addEventListener('load', schedulePadding, true);
+    const layoutObserver = new MutationObserver(schedulePadding);
+    layoutObserver.observe(previewPane, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    });
+    layoutObserver.observe(document.body ?? document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+    this.scrollDisposables.push(() => {
+      window.removeEventListener('resize', schedulePadding);
+      previewPane.removeEventListener('load', schedulePadding, true);
+      layoutObserver.disconnect();
+    });
+    this.schedulePreviewPadding();
+  }
+
+  // Ignore scroll events caused by our own programmatic scroll, even when a
+  // throttled or delayed delivery lands after the time-based source lock has
+  // already expired. Without this, the echoed event can bounce the scroll
+  // position back through the opposite sync direction (ping-pong).
+  private consumeProgrammaticScroll(element: HTMLElement): boolean {
+    const expected = this.expectedScroll;
+    if (expected === undefined || expected.element !== element) {
+      return false;
+    }
+    this.expectedScroll = undefined;
+    if (performance.now() - expected.time > ECHO_GUARD_MS) {
+      return false;
+    }
+    return Math.abs(element.scrollTop - expected.top) < 1;
   }
 
   private attachSelectionListeners(previewPane: HTMLElement): void {
@@ -455,119 +536,201 @@ export class BidirectionalPreviewSync {
   }
 
   private syncEditorToPreview(editorScroller: HTMLElement, previewPane: HTMLElement): void {
-    const target = this.editorReference();
-    const position = this.previewPositionForLine(target.line, target.progress);
+    const view = MarkEdit.editorView;
+    const verticalOffset = this.editorPreviewVerticalOffset(editorScroller, previewPane);
+    const referenceOffset = this.editorReferenceOffset(editorScroller);
+    const line = editorLineAtContentY(view, editorScroller.scrollTop + referenceOffset);
+    const paddingTop = previewPaddingTop(previewPane);
+    const position = previewContentYForLine(line, this.blockIndex.scrollBlocks(), paddingTop);
     if (position === undefined) {
       return;
     }
 
-    const verticalOffset = this.editorPreviewVerticalOffset(editorScroller, previewPane);
-    const referenceOffset = this.editorReferenceOffset(editorScroller) + verticalOffset;
-    const desired = clamp(position - referenceOffset, 0, maxScrollTop(previewPane));
+    // Keep both scrollbars at exactly 0 at the document start instead of
+    // leaving the preview at (padding - chrome offset) pixels.
+    const atTop = editorScroller.scrollTop <= 0 && referenceOffset <= 0;
+    const raw = position + paddingTop - verticalOffset - referenceOffset;
+    if (!atTop && raw > maxScrollTop(previewPane)) {
+      // The editor's height map is measured lazily; near the end the mapped
+      // position can exceed the end space computed from earlier estimates.
+      // Grow the preview end space in the same frame so the preview can reach
+      // this position.
+      this.setPreviewExtraPadding(previewPane, this.previewExtraPadding + (raw - maxScrollTop(previewPane)));
+    }
+    const desired = atTop ? 0 : clamp(raw, 0, maxScrollTop(previewPane));
     if (Math.abs(previewPane.scrollTop - desired) < 1) {
       return;
     }
 
+    this.lastSyncSource = 'editor';
     this.withSource('editor', () => {
       const animated = this.animatedForSyncFrom('editor');
+      this.expectedScroll = { element: previewPane, top: desired, time: performance.now() };
       scrollElementTo(previewPane, desired, animated);
       this.releaseSourceAfterScroll(previewPane, animated);
     });
   }
 
   private syncPreviewToEditor(editorScroller: HTMLElement, previewPane: HTMLElement): void {
-    const line = this.previewReferenceLine(previewPane);
+    const view = MarkEdit.editorView;
+    const verticalOffset = this.editorPreviewVerticalOffset(editorScroller, previewPane);
+    const referenceOffset = this.editorReferenceOffset(editorScroller);
+    const paddingTop = previewPaddingTop(previewPane);
+    const contentY = previewPane.scrollTop + verticalOffset + referenceOffset - paddingTop;
+    const line = previewLineForContentY(contentY, this.blockIndex.scrollBlocks(), paddingTop);
     if (line === undefined) {
       return;
     }
 
-    const desired = this.editorScrollTopForLine(
-      line,
-      previewPane,
-      this.editorPreviewVerticalOffset(editorScroller, previewPane),
-    );
-    if (desired === undefined || Math.abs(editorScroller.scrollTop - desired) < 1) {
+    const desired = clamp(editorContentYForLine(view, line) - referenceOffset, 0, maxScrollTop(editorScroller));
+    if (Math.abs(editorScroller.scrollTop - desired) < 1) {
       return;
     }
 
+    this.lastSyncSource = 'preview';
     this.withSource('preview', () => {
       const animated = this.animatedForSyncFrom('preview');
+      this.expectedScroll = { element: editorScroller, top: desired, time: performance.now() };
       scrollElementTo(editorScroller, desired, animated);
       this.releaseSourceAfterScroll(editorScroller, animated);
     });
   }
 
-  private editorReference(): { line: number; progress: number } {
+  // The editor lets the view scroll past the last line (CodeMirror's
+  // scrollPastEnd): at the bottom, the reference point reaches the last lines
+  // while the last lines sit well above the viewport bottom. Mirror that room
+  // as trailing space inside the preview scroller so both panes can scroll to
+  // the same positions and reach their end together; otherwise the preview
+  // clamps at its end early while the editor keeps scrolling into its blank
+  // area. The space is a ::after pseudo-element (not padding on the pane,
+  // which would grow the side-by-side grid track) driven by a CSS variable.
+  private schedulePreviewPadding(): void {
+    if (this.paddingFrame !== undefined) {
+      return;
+    }
+    this.paddingFrame = requestAnimationFrame(() => {
+      this.paddingFrame = undefined;
+      this.refreshPreviewPadding();
+    });
+  }
+
+  private maybeSchedulePaddingRefresh(editorScroller: HTMLElement, previewPane: HTMLElement): void {
+    if (this.previewPaddingSignature(editorScroller, previewPane) !== this.layoutSignature) {
+      this.schedulePreviewPadding();
+    }
+  }
+
+  private nearScrollEnd(element: HTMLElement): boolean {
+    return element.scrollTop + element.clientHeight >= element.scrollHeight - 2;
+  }
+
+  // Editor chrome (for example the cursor-driven heading breadcrumb) and the
+  // scrollable ranges can change while scrolling, which changes how much room
+  // the preview end space must provide.
+  private previewPaddingSignature(editorScroller: HTMLElement, previewPane: HTMLElement): string {
+    return [
+      Math.round(this.editorPreviewVerticalOffset(editorScroller, previewPane)),
+      Math.round(maxScrollTop(editorScroller)),
+      Math.round(maxScrollTop(previewPane)),
+      Math.round(previewPaddingTop(previewPane)),
+    ].join('|');
+  }
+
+  private refreshPreviewPadding(): void {
+    const previewPane = this.paddingTarget;
+    if (!this.started || previewPane === undefined || previewPane !== this.attachedPreviewPane) {
+      return;
+    }
     const view = MarkEdit.editorView;
-    const editorScroller = view.scrollDOM;
-    const referenceHeight = editorScroller.scrollTop + this.editorReferenceOffset(editorScroller);
-    const block = view.lineBlockAtHeight(referenceHeight);
-    const line = view.state.doc.lineAt(block.from).number - 1;
-    const progress = block.height > 0 ? clamp((referenceHeight - block.top) / block.height, 0, 1) : 0;
-    return { line, progress };
+    const editorScroller = view?.scrollDOM;
+    if (editorScroller === undefined) {
+      return;
+    }
+
+    if (previewPane.classList.contains('overlay')) {
+      this.setPreviewExtraPadding(previewPane, 0);
+      this.observedPreviewScrollHeight = previewPane.scrollHeight;
+      this.layoutSignature = '';
+      return;
+    }
+
+    const verticalOffset = this.editorPreviewVerticalOffset(editorScroller, previewPane);
+    const referenceOffset = this.editorReferenceOffset(editorScroller);
+    const paddingTop = previewPaddingTop(previewPane);
+    const line = editorLineAtContentY(view, maxScrollTop(editorScroller) + referenceOffset);
+    const position = previewContentYForLine(line, this.blockIndex.scrollBlocks(), paddingTop);
+    if (position === undefined) {
+      this.setPreviewExtraPadding(previewPane, 0);
+      this.observedPreviewScrollHeight = previewPane.scrollHeight;
+      this.layoutSignature = '';
+      return;
+    }
+
+    const desiredEnd = Math.max(0, position + paddingTop - verticalOffset - referenceOffset);
+    const currentMax = maxScrollTop(previewPane);
+    const extra = Math.max(0, this.previewExtraPadding + (desiredEnd - currentMax));
+    const changed = this.setPreviewExtraPadding(previewPane, extra);
+    this.observedPreviewScrollHeight = previewPane.scrollHeight;
+    this.layoutSignature = this.previewPaddingSignature(editorScroller, previewPane);
+    if (changed && this.lastSyncSource === 'editor') {
+      this.syncEditorToPreview(editorScroller, previewPane);
+    } else if (changed && this.lastSyncSource === 'preview') {
+      this.syncPreviewToEditor(editorScroller, previewPane);
+    }
   }
 
-  private previewPositionForLine(line: number, progress: number): number | undefined {
-    const exact = this.blockIndex.atLine(line);
-    if (exact !== undefined) {
-      const relative = relativeProgress(line, progress, exact.from, exact.to);
-      return exact.top + exact.height * relative;
+  private setPreviewExtraPadding(previewPane: HTMLElement, extra: number): boolean {
+    const normalized = extra > 0.5 ? Math.ceil(extra) : 0;
+    if (Math.abs(normalized - this.previewExtraPadding) < 1) {
+      return false;
     }
-
-    const { before, after } = this.blockIndex.enclosingLine(line);
-    if (before !== undefined && after !== undefined && before !== after) {
-      const beforeBottom = before.top + before.height;
-      const gapLines = Math.max(1, after.from - before.to);
-      const linesIntoGap = Math.max(0, line - before.to) + progress;
-      const interpolation = clamp(linesIntoGap / gapLines, 0, 1);
-      return beforeBottom + (after.top - beforeBottom) * interpolation;
+    if (normalized === 0) {
+      previewPane.style.removeProperty(PREVIEW_END_SPACE_VAR);
+    } else {
+      this.ensurePreviewEndSpaceStyle();
+      previewPane.style.setProperty(PREVIEW_END_SPACE_VAR, `${normalized}px`);
     }
-
-    if (before !== undefined) {
-      return before.top + before.height;
-    }
-
-    return after?.top;
+    this.previewExtraPadding = normalized;
+    return true;
   }
 
-  private previewReferenceLine(previewPane: HTMLElement): number | undefined {
-    const y = previewPane.scrollTop + this.previewReferenceOffset(previewPane);
-    const exact = this.blockIndex.atY(y);
-    if (exact !== undefined) {
-      return lineForY(exact, y);
+  private ensurePreviewEndSpaceStyle(): void {
+    if (document.getElementById(PREVIEW_END_SPACE_STYLE_ID) !== null) {
+      return;
     }
-
-    const { before, after } = this.blockIndex.enclosingY(y);
-    if (before !== undefined && after !== undefined && before !== after) {
-      const beforeBottom = before.top + before.height;
-      const gapHeight = Math.max(1, after.top - beforeBottom);
-      const interpolation = clamp((y - beforeBottom) / gapHeight, 0, 1);
-      return before.to + (after.from - before.to) * interpolation;
-    }
-
-    if (before !== undefined) {
-      return before.to;
-    }
-
-    return after?.from;
+    const style = document.createElement('style');
+    style.id = PREVIEW_END_SPACE_STYLE_ID;
+    style.textContent =
+      `.markdown-body::after {
+  content: "";
+  display: block;
+  height: var(${PREVIEW_END_SPACE_VAR}, 0px);
+  pointer-events: none;
+}`;
+    (document.head ?? document.documentElement).appendChild(style);
   }
 
-  private editorScrollTopForLine(lineFloat: number, previewPane: HTMLElement, verticalOffset: number): number | undefined {
-    const view = MarkEdit.editorView;
-    const doc = view.state.doc;
-    const lineNumber = clamp(Math.round(lineFloat) + 1, 1, doc.lines);
-    const pos = doc.line(lineNumber).from;
-    const block = view.lineBlockAt(pos);
-    const referenceOffset = this.previewReferenceOffset(previewPane) - verticalOffset;
-    return clamp(block.top - referenceOffset, 0, maxScrollTop(view.scrollDOM));
+  private capturePreviewPadding(previewPane: HTMLElement): void {
+    if (this.paddingTarget === previewPane) {
+      return;
+    }
+    this.restorePreviewPadding();
+    this.paddingTarget = previewPane;
+    this.previewExtraPadding = 0;
+    this.observedPreviewScrollHeight = 0;
+    this.layoutSignature = '';
+  }
+
+  private restorePreviewPadding(): void {
+    this.paddingTarget?.style.removeProperty(PREVIEW_END_SPACE_VAR);
+    this.paddingTarget = undefined;
+    this.previewExtraPadding = 0;
+    this.observedPreviewScrollHeight = 0;
+    this.layoutSignature = '';
   }
 
   private editorReferenceOffset(editorScroller: HTMLElement): number {
     return editorScroller.clientHeight * this.settings.referenceRatio;
-  }
-
-  private previewReferenceOffset(previewPane: HTMLElement): number {
-    return previewPane.clientHeight * this.settings.referenceRatio;
   }
 
   // Editor chrome above the scroller (for example the CodeMirror breadcrumb
@@ -757,29 +920,16 @@ export class BidirectionalPreviewSync {
   }
 }
 
-function lineForY(entry: BlockEntry, y: number): number {
-  if (entry.to <= entry.from) {
-    return entry.from;
-  }
-
-  const progress = clamp((y - entry.top) / entry.height, 0, 1);
-  return entry.from + (entry.to - entry.from) * progress;
-}
-
-function relativeProgress(line: number, progress: number, from: number, to: number): number {
-  const count = to - from;
-  if (count < 1) {
-    return line === from ? progress : 0;
-  }
-
-  return clamp(((line - from) + progress) / count, 0, 1);
-}
-
 function scrollElementTo(element: HTMLElement, top: number, animated: boolean): void {
   element.scrollTo({
     top,
     behavior: animated ? 'smooth' : 'instant',
   });
+}
+
+function previewPaddingTop(previewPane: HTMLElement): number {
+  const value = parseFloat(getComputedStyle(previewPane).paddingTop);
+  return Number.isFinite(value) ? value : 0;
 }
 
 function maxScrollTop(element: HTMLElement): number {

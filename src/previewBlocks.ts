@@ -1,3 +1,5 @@
+import { normalizeScrollBlocks } from './scrollMapping';
+
 export type BlockEntry = {
   element: HTMLElement;
   from: number;
@@ -9,6 +11,7 @@ export type BlockEntry = {
 export class PreviewBlockIndex {
   private container: HTMLElement | undefined;
   private entries: BlockEntry[] = [];
+  private scrollEntries: BlockEntry[] = [];
   private dirty = true;
   private observer: MutationObserver | undefined;
   private rebuildFrame: number | undefined;
@@ -39,6 +42,7 @@ export class PreviewBlockIndex {
     }
     this.container = undefined;
     this.entries = [];
+    this.scrollEntries = [];
     this.dirty = true;
   }
 
@@ -59,6 +63,15 @@ export class PreviewBlockIndex {
       this.rebuild();
     }
     return this.entries;
+  }
+
+  /**
+   * Outermost blocks only, for the scroll line <-> pixel mapping. Selection
+   * mapping keeps using the nested entries from `all()`.
+   */
+  scrollBlocks(): BlockEntry[] {
+    this.all();
+    return this.scrollEntries;
   }
 
   atLine(line: number): BlockEntry | undefined {
@@ -155,6 +168,7 @@ export class PreviewBlockIndex {
     const container = this.container;
     if (container === undefined) {
       this.entries = [];
+      this.scrollEntries = [];
       this.dirty = false;
       return;
     }
@@ -163,6 +177,7 @@ export class PreviewBlockIndex {
       .map(element => entryFor(container, element))
       .filter(entry => entry !== undefined)
       .sort((a, b) => a.from - b.from || a.top - b.top);
+    this.scrollEntries = normalizeScrollBlocks(this.entries);
 
     this.dirty = false;
   }
