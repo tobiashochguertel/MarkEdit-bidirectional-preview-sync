@@ -461,7 +461,9 @@ export class BidirectionalPreviewSync {
       return;
     }
 
-    const desired = clamp(position - this.previewReferenceOffset(previewPane), 0, maxScrollTop(previewPane));
+    const verticalOffset = this.editorPreviewVerticalOffset(editorScroller, previewPane);
+    const referenceOffset = this.editorReferenceOffset(editorScroller) + verticalOffset;
+    const desired = clamp(position - referenceOffset, 0, maxScrollTop(previewPane));
     if (Math.abs(previewPane.scrollTop - desired) < 1) {
       return;
     }
@@ -479,7 +481,11 @@ export class BidirectionalPreviewSync {
       return;
     }
 
-    const desired = this.editorScrollTopForLine(line);
+    const desired = this.editorScrollTopForLine(
+      line,
+      previewPane,
+      this.editorPreviewVerticalOffset(editorScroller, previewPane),
+    );
     if (desired === undefined || Math.abs(editorScroller.scrollTop - desired) < 1) {
       return;
     }
@@ -546,13 +552,14 @@ export class BidirectionalPreviewSync {
     return after?.from;
   }
 
-  private editorScrollTopForLine(lineFloat: number): number | undefined {
+  private editorScrollTopForLine(lineFloat: number, previewPane: HTMLElement, verticalOffset: number): number | undefined {
     const view = MarkEdit.editorView;
     const doc = view.state.doc;
     const lineNumber = clamp(Math.round(lineFloat) + 1, 1, doc.lines);
     const pos = doc.line(lineNumber).from;
     const block = view.lineBlockAt(pos);
-    return clamp(block.top - this.editorReferenceOffset(view.scrollDOM), 0, maxScrollTop(view.scrollDOM));
+    const referenceOffset = this.previewReferenceOffset(previewPane) - verticalOffset;
+    return clamp(block.top - referenceOffset, 0, maxScrollTop(view.scrollDOM));
   }
 
   private editorReferenceOffset(editorScroller: HTMLElement): number {
@@ -561,6 +568,20 @@ export class BidirectionalPreviewSync {
 
   private previewReferenceOffset(previewPane: HTMLElement): number {
     return previewPane.clientHeight * this.settings.referenceRatio;
+  }
+
+  // Editor chrome above the scroller (for example the CodeMirror breadcrumb
+  // panel supplied by MarkEdit-breadcrumb) pushes the editor's visible content
+  // down relative to the preview pane. Account for that offset so the same
+  // source line lands at the same screen height in both visible panes. Overlay
+  // preview mode has no paired visible pane, so leave its coordinates untouched.
+  private editorPreviewVerticalOffset(editorScroller: HTMLElement, previewPane: HTMLElement): number {
+    if (previewPane.classList.contains('overlay')) {
+      return 0;
+    }
+
+    const offset = editorScroller.getBoundingClientRect().top - previewPane.getBoundingClientRect().top;
+    return Number.isFinite(offset) ? Math.max(0, offset) : 0;
   }
 
   private withSource(source: Exclude<SyncSource, 'none'>, action: () => void): void {
